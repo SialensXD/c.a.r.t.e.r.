@@ -1,4 +1,4 @@
-"""AI handler — Картер через нативный Gemini SDK с веб-поиском."""
+"""AI handler — Картер через нативный Gemini SDK с веб-поиском и диагностикой grounding."""
 
 import re
 import logging
@@ -103,21 +103,6 @@ class AIHandler:
         self.model = GEMINI_MODEL
         self.client = genai.Client(api_key=self.api_key)
 
-    def _did_grounding_happen(response) -> bool:
-    """True, если модель реально выполнила веб-поиск."""
-    try:
-        for c in (getattr(response, "candidates", None) or []):
-            gm = getattr(c, "grounding_metadata", None)
-            if gm is None:
-                continue
-            if (getattr(gm, "web_search_queries", None)
-                    or getattr(gm, "grounding_chunks", None)
-                    or getattr(gm, "search_entry_point", None)):
-                return True
-    except Exception:
-        pass
-    return False
-    
     def _build_system_prompt(
         self,
         is_owner: bool,
@@ -153,6 +138,38 @@ class AIHandler:
                 )
             )
         return contents
+
+    @staticmethod
+    def _did_grounding_happen(response) -> bool:
+        """True, если модель реально выполнила веб-поиск (grounding)."""
+        try:
+            for c in (getattr(response, "candidates", None) or []):
+                gm = getattr(c, "grounding_metadata", None)
+                if gm is None:
+                    continue
+                if (getattr(gm, "web_search_queries", None)
+                        or getattr(gm, "grounding_chunks", None)
+                        or getattr(gm, "search_entry_point", None)):
+                    return True
+        except Exception as e:
+            logger.debug(f"[GEMINI] grounding check failed: {e}")
+        return False
+
+    @staticmethod
+    def _extract_search_queries(response) -> list:
+        """Достаём поисковые запросы из метаданных (для логов)."""
+        queries = []
+        try:
+            for c in (getattr(response, "candidates", None) or []):
+                gm = getattr(c, "grounding_metadata", None)
+                if gm is None:
+                    continue
+                q = getattr(gm, "web_search_queries", None)
+                if q:
+                    queries.extend(q)
+        except Exception:
+            pass
+        return queries
 
     async def generate_response(
         self,
@@ -204,14 +221,28 @@ class AIHandler:
                 contents=contents,
                 config=config,
             )
-            logger.info(
-                f"[GEMINI] OK, is_owner={is_owner}, "
-                f"contents={len(contents)}, model={self.model}, "
-                f"search={enable_search}"
-            )
         except Exception as e:
-            logger.error(f"[GEMINI] FAILED: {type(e).__name__}: {e}")
+            logger.error(
+                f"[GEMINI] FAILED: {type(e).__name__}: {e} "
+                f"(model={self.model}, search={enable_search})"
+            )
             raise
+
+        # --- Диагностика grounding ---
+        did_search = self._did_grounding_happen(response)
+        search_queries = self._extract_search_queries(response)
+
+        logger.info(
+            f"[GEMINI] OK is_owner={is_owner} contents={len(contents)} "
+            f"model={self.model} search_requested={enable_search} "
+            f"did_search={did_search} queries={search_queries}"
+        )
+        if enable_search and not did_search:
+            logger.warning(
+                "[GEMINI] Search requested but NOT performed "
+                "(likely free tier or unsupported model). "
+                "Model responded from memory."
+            )
 
         return response.text or "Секунду, Сэр. Что-то не отвечает."
 
