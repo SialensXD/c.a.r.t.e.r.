@@ -103,6 +103,21 @@ class AIHandler:
         self.model = GEMINI_MODEL
         self.client = genai.Client(api_key=self.api_key)
 
+    def _did_grounding_happen(response) -> bool:
+    """True, если модель реально выполнила веб-поиск."""
+    try:
+        for c in (getattr(response, "candidates", None) or []):
+            gm = getattr(c, "grounding_metadata", None)
+            if gm is None:
+                continue
+            if (getattr(gm, "web_search_queries", None)
+                    or getattr(gm, "grounding_chunks", None)
+                    or getattr(gm, "search_entry_point", None)):
+                return True
+    except Exception:
+        pass
+    return False
+    
     def _build_system_prompt(
         self,
         is_owner: bool,
