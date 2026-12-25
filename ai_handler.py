@@ -1,5 +1,6 @@
 """AI handler — Картер через нативный Gemini SDK с веб-поиском."""
 
+import re
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Optional
@@ -10,6 +11,15 @@ from config import GEMINI_API_KEY, GEMINI_MODEL, OWNER_NAME, TZ_OFFSET_HOURS
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+# Команда для принудительного веб-поиска: «Картер, найди ...»
+SEARCH_COMMAND_RE = re.compile(r"^\s*картер\s*[,.]?\s*найди\b", re.IGNORECASE)
+
+
+def is_search_command(text: str) -> bool:
+    """True, если сообщение начинается с 'Картер, найди ...'."""
+    return bool(SEARCH_COMMAND_RE.match(text or ""))
 
 
 # ============================================================
@@ -98,15 +108,23 @@ class AIHandler:
         is_owner: bool,
         user_name: str = "незнакомец",
         message_count: int = 1,
+        enable_search: bool = False,
     ) -> str:
         now = datetime.now(timezone.utc) + timedelta(hours=TZ_OFFSET_HOURS)
         template = SYSTEM_PROMPT_OWNER if is_owner else SYSTEM_PROMPT_GUEST
-        return template.format(
+        prompt = template.format(
             owner=OWNER_NAME,
             current_datetime=now.strftime("%d.%m.%Y, %H:%M (%A)"),
             message_count=message_count,
             user_name=user_name,
         )
+        if enable_search:
+            prompt += (
+                "\n\n# Особое указание\n"
+                "Сэр дал команду «Картер, найди». Обязательно используй "
+                "веб-поиск, чтобы дать актуальный ответ. Не отвечай по памяти."
+            )
+        return prompt
 
     def _history_to_contents(self, history: List[Dict]) -> List[types.Content]:
         """Конвертируем историю из формата OpenAI в формат google-genai."""
@@ -128,11 +146,13 @@ class AIHandler:
         message_count: int = 1,
         is_owner: bool = True,
         user_name: str = "незнакомец",
+        enable_search: bool = False,
     ) -> str:
         system_prompt = self._build_system_prompt(
             is_owner=is_owner,
             user_name=user_name,
             message_count=message_count,
+            enable_search=enable_search,
         )
 
         history = list(conversation_history or [])[-10:]
@@ -152,12 +172,16 @@ class AIHandler:
                 )
             )
 
-        config = types.GenerateContentConfig(
+        config_kwargs = dict(
             system_instruction=system_prompt,
-            #tools=[types.Tool(google_search=types.GoogleSearch())],
             temperature=0.75,
             max_output_tokens=2500,
         )
+        if enable_search:
+            config_kwargs["tools"] = [
+                types.Tool(google_search=types.GoogleSearch())
+            ]
+        config = types.GenerateContentConfig(**config_kwargs)
 
         try:
             response = await self.client.aio.models.generate_content(
@@ -167,7 +191,8 @@ class AIHandler:
             )
             logger.info(
                 f"[GEMINI] OK, is_owner={is_owner}, "
-                f"contents={len(contents)}, model={self.model}"
+                f"contents={len(contents)}, model={self.model}, "
+                f"search={enable_search}"
             )
         except Exception as e:
             logger.error(f"[GEMINI] FAILED: {type(e).__name__}: {e}")
