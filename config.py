@@ -32,6 +32,9 @@ OWNER_USER_ID = int(os.environ.get("OWNER_USER_ID", "7857165309"))
 # Часовой пояс
 TZ_OFFSET_HOURS = int(os.environ.get("TZ_OFFSET_HOURS", "3"))
 
+# Tavily Search API (опционально)
+TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY")
+TAVILY_MAX_RESULTS = int(os.environ.get("TAVILY_MAX_RESULTS", "5"))
 
 def webhook_url() -> str | None:
     """Return the public webhook URL when the service is configured for webhooks."""
