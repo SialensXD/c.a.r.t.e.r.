@@ -14,9 +14,10 @@ from config import (
     PORT,
     WEBHOOK_SECRET,
     WEBHOOK_PATH,
+    TZ_OFFSET_HOURS,
     webhook_url,
 )
-from ai_handler import ai_handler
+from ai_handler import ai_handler, is_search_command
 from handlers.user import register_user_handlers
 
 from aiohttp import web
@@ -36,12 +37,24 @@ db_pool = None
 START_TIME = datetime.now(timezone.utc)
 APP_ROOT = Path(__file__).resolve().parent
 
-busy_mode = False
-busy_since = None
+# Глобальное состояние Картера: включён / полностью отключён
+carter_enabled = True
+carter_since = None
 
 # Ограниченный буфер в памяти (LRU на 500 юзеров, по 20 сообщений)
 MAX_MEMORY_USERS = 500
 conversation_history: "OrderedDict[int, list]" = OrderedDict()
+
+# Локи на чат — чтобы не было гонок при быстрых сериях сообщений
+_chat_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_lock(chat_id: int) -> asyncio.Lock:
+    lock = _chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _chat_locks[chat_id] = lock
+    return lock
 
 
 def _remember_history(user_id: int, history: list):
@@ -50,6 +63,12 @@ def _remember_history(user_id: int, history: list):
     conversation_history.move_to_end(user_id)
     while len(conversation_history) > MAX_MEMORY_USERS:
         conversation_history.popitem(last=False)
+
+
+def _fmt_local(dt) -> str:
+    if not dt:
+        return "—"
+    return (dt + timedelta(hours=TZ_OFFSET_HOURS)).strftime("%H:%M")
 
 
 async def health_check(request):
@@ -108,25 +127,27 @@ async def init_db():
         logging.warning(f"⚠️ Не удалось подключиться к БД: {e}")
 
 
-async def load_busy_state():
-    """Подгружаем busy_mode из БД после рестарта."""
-    global busy_mode, busy_since
+async def load_carter_state():
+    """Подгружаем состояние Картера из БД после рестарта."""
+    global carter_enabled, carter_since
     if not db_pool:
         return
     try:
         async with db_pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT value, updated_at FROM settings WHERE key = 'busy_mode'"
+                "SELECT value, updated_at FROM settings WHERE key = 'carter_enabled'"
             )
-            if row and row["value"] == "1":
-                busy_mode = True
-                busy_since = row["updated_at"]
-                logging.info(f"🔴 busy_mode восстановлен из БД (с {busy_since})")
+            if row:
+                carter_enabled = row["value"] == "1"
+                carter_since = row["updated_at"]
+                logging.info(
+                    f"⚙️ carter_enabled={carter_enabled} (с {carter_since})"
+                )
     except Exception as e:
-        logging.error(f"Ошибка загрузки busy_mode: {e}")
+        logging.error(f"Ошибка загрузки carter_enabled: {e}")
 
 
-async def save_busy_state():
+async def save_carter_state():
     if not db_pool:
         return
     try:
@@ -134,14 +155,14 @@ async def save_busy_state():
             await conn.execute(
                 """
                 INSERT INTO settings (key, value, updated_at)
-                VALUES ('busy_mode', $1, NOW())
+                VALUES ('carter_enabled', $1, NOW())
                 ON CONFLICT (key) DO UPDATE
                 SET value = EXCLUDED.value, updated_at = NOW()
                 """,
-                "1" if busy_mode else "0",
+                "1" if carter_enabled else "0",
             )
     except Exception as e:
-        logging.error(f"Ошибка сохранения busy_mode: {e}")
+        logging.error(f"Ошибка сохранения carter_enabled: {e}")
 
 
 async def save_user_message(user_id: int, username: str, first_name: str):
@@ -211,42 +232,48 @@ async def clear_conversation_history(user_id: int):
         logging.error(f"Ошибка очистки истории: {e}")
 
 
-def get_busy_keyboard():
+def get_carter_keyboard():
     builder = InlineKeyboardBuilder()
-    if busy_mode:
-        builder.button(text="🟢 Доступен", callback_data="toggle_busy")
+    if carter_enabled:
+        builder.button(text="🔴 Отключить Картера", callback_data="toggle_carter")
     else:
-        builder.button(text="🔴 Занят", callback_data="toggle_busy")
+        builder.button(text="🟢 Включить Картера", callback_data="toggle_carter")
     builder.adjust(1)
     return builder.as_markup()
 
 
-def _busy_status_text() -> str:
+def _carter_status_text() -> str:
+    state = "🟢 ВКЛЮЧЁН" if carter_enabled else "🔴 ОТКЛЮЧЁН"
+    hint = (
+        "Картер отвечает только на твои сообщения."
+        if carter_enabled
+        else "Картер полностью отключён и никому не отвечает."
+    )
     return (
         f"👀 <b>Привет, я из будущего, снова фиксы?</b>\n\n"
-        f"Режим: {'🔴 ЗАНЯТ' if busy_mode else '🟢 ДОСТУПЕН'}\n"
-        f"{'Включен: ' + busy_since.strftime('%H:%M') if busy_since else 'Отключен'}\n\n"
-        f"{'Картер будет отвечать на сообщения вместо тебя.' if busy_mode else 'Ты отвечаешь на сообщения сам.'}"
+        f"Картер: {state}\n"
+        f"Последнее изменение: {_fmt_local(carter_since)}\n\n"
+        f"{hint}"
     )
 
 
-@dp.callback_query(F.data == "toggle_busy")
-async def toggle_busy_mode(callback: types.CallbackQuery):
-    global busy_mode, busy_since
+@dp.callback_query(F.data == "toggle_carter")
+async def toggle_carter_mode(callback: types.CallbackQuery):
+    global carter_enabled, carter_since
     if callback.from_user.id != OWNER_USER_ID:
         await callback.answer("⚠️ Эта команда только для владельца!", show_alert=True)
         return
 
-    busy_mode = not busy_mode
-    busy_since = datetime.now(timezone.utc) if busy_mode else None
-    await save_busy_state()
+    carter_enabled = not carter_enabled
+    carter_since = datetime.now(timezone.utc)
+    await save_carter_state()
 
-    status = "занятости" if busy_mode else "доступности"
-    await callback.answer(f"✅ Режим {status} включен!")
+    status = "включён" if carter_enabled else "отключён"
+    await callback.answer(f"✅ Картер {status}!")
 
     await callback.message.edit_text(
-        _busy_status_text(),
-        reply_markup=get_busy_keyboard(),
+        _carter_status_text(),
+        reply_markup=get_carter_keyboard(),
         parse_mode="HTML"
     )
 
@@ -255,54 +282,56 @@ async def toggle_busy_mode(callback: types.CallbackQuery):
 async def cmd_status(message: types.Message):
     uptime = datetime.now(timezone.utc) - START_TIME
     uptime -= timedelta(microseconds=uptime.microseconds)
-    ping_ms = (datetime.now(timezone.utc) - message.date).total_seconds() * 1000
 
     text = (
         "🤖 <b>СТАТУС AI-АССИСТЕНТА</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🟢 Состояние: <b>Онлайн</b>\n\n"
         f"⏱  Аптайм: <b>{uptime}</b>\n\n"
-        f"🏓 Задержка: <b>~{int(ping_ms)} мс</b>\n\n"
-        f"🤖 Режим: <b>{'🔴 ЗАНЯТ' if busy_mode else '🟢 ДОСТУПЕН'}</b>\n\n"
+        f"🤖 Картер: <b>{'🟢 ВКЛЮЧЁН' if carter_enabled else '🔴 ОТКЛЮЧЁН'}</b>\n\n"
         f"💬 Диалогов в памяти: <b>{len(conversation_history)}</b>\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
     if message.from_user.id == OWNER_USER_ID:
-        text += "\n\n" + ("🔴 Картер отвечает вместо тебя" if busy_mode else "🟢 Ты отвечаешь сам")
-        await message.answer(text, reply_markup=get_busy_keyboard(), parse_mode="HTML")
+        text += "\n\n" + (
+            "🟢 Картер отвечает на твои сообщения"
+            if carter_enabled
+            else "🔴 Картер полностью отключён"
+        )
+        await message.answer(text, reply_markup=get_carter_keyboard(), parse_mode="HTML")
     else:
         await message.answer(text, parse_mode="HTML")
 
 
-@dp.message(Command("busy"))
-async def cmd_busy(message: types.Message):
+@dp.message(Command("carter_on"))
+async def cmd_carter_on(message: types.Message):
     if message.from_user.id != OWNER_USER_ID:
         await message.answer("⚠️ Эта команда только для владельца!")
         return
-    global busy_mode, busy_since
-    busy_mode = True
-    busy_since = datetime.now(timezone.utc)
-    await save_busy_state()
+    global carter_enabled, carter_since
+    carter_enabled = True
+    carter_since = datetime.now(timezone.utc)
+    await save_carter_state()
     await message.answer(
-        "🔴 <b>РЕЖИМ ЗАНЯТОСТИ ВКЛЮЧЕН</b>\n\nAI-ассистент будет отвечать на сообщения вместо тебя.",
-        reply_markup=get_busy_keyboard(),
+        "🟢 <b>КАРТЕР ВКЛЮЧЁН</b>\n\nТеперь он отвечает на твои сообщения.",
+        reply_markup=get_carter_keyboard(),
         parse_mode="HTML"
     )
 
 
-@dp.message(Command("available"))
-async def cmd_available(message: types.Message):
+@dp.message(Command("carter_off"))
+async def cmd_carter_off(message: types.Message):
     if message.from_user.id != OWNER_USER_ID:
         await message.answer("⚠️ Эта команда только для владельца!")
         return
-    global busy_mode, busy_since
-    busy_mode = False
-    busy_since = None
-    await save_busy_state()
+    global carter_enabled, carter_since
+    carter_enabled = False
+    carter_since = datetime.now(timezone.utc)
+    await save_carter_state()
     await message.answer(
-        "🟢 <b>РЕЖИМ ДОСТУПНОСТИ ВКЛЮЧЕН</b>\n\nТеперь ты отвечаешь на сообщения сам.",
-        reply_markup=get_busy_keyboard(),
+        "🔴 <b>КАРТЕР ОТКЛЮЧЁН</b>\n\nОн больше не отвечает.",
+        reply_markup=get_carter_keyboard(),
         parse_mode="HTML"
     )
 
@@ -361,9 +390,12 @@ async def handle_message(message: types.Message):
         logging.info("[BIZ] skip: no text")
         return
 
-    # Владельцу — всегда. Остальным — только в busy_mode.
-    if not is_owner and not busy_mode:
-        logging.info("[BIZ] skip: not owner and busy_mode=False")
+    # Отвечаем ТОЛЬКО хозяину и ТОЛЬКО когда Картер включён.
+    if not is_owner:
+        logging.info("[BIZ] skip: not owner")
+        return
+    if not carter_enabled:
+        logging.info("[BIZ] skip: carter disabled")
         return
 
     bcid = message.business_connection_id
@@ -377,129 +409,134 @@ async def handle_message(message: types.Message):
     except Exception as e:
         logging.warning(f"[BIZ] send_chat_action failed: {e}")
 
-    # История по chat_id
-    history_key = message.chat.id
-    history = list(conversation_history.get(history_key, []))[-10:]
-    message_count = len(history) // 2 + 1
+    # Сериализуем обработку одного чата: история → генерация → отправка → сохранение
+    async with _get_lock(message.chat.id):
+        history_key = message.chat.id
+        history = list(conversation_history.get(history_key, []))[-10:]
+        message_count = len(history) // 2 + 1
 
-    # --- GEMINI с ретраем ---
-    ai_response = None
-    for attempt in range(2):
-        try:
-            logging.info(
-                f"[BIZ] calling Gemini, attempt={attempt + 1}, "
-                f"is_owner={is_owner}, history_len={len(history)}, "
-                f"msg_count={message_count}"
-            )
-            ai_response = await ai_handler.generate_response(
-                message.text,
-                history,
-                message_count=message_count,
-                is_owner=is_owner,
-                user_name=first_name or "незнакомец",
-            )
-            if ai_response and ai_response.strip():
-                logging.info(f"[BIZ] Gemini OK, len={len(ai_response)}")
-                break
-        except Exception as e:
-            logging.error(
-                f"[BIZ] Gemini FAILED attempt {attempt + 1}: "
-                f"{type(e).__name__}: {e}",
-                exc_info=True,
-            )
-            if attempt == 0:
-                await asyncio.sleep(2)
+        enable_search = is_search_command(message.text)
+        logging.info(f"[BIZ] enable_search={enable_search}")
 
-    if not ai_response or not ai_response.strip():
-        ai_response = "Секунду, Сэр. Связь пропала."
+        # --- GEMINI с ретраем ---
+        ai_response = None
+        for attempt in range(2):
+            try:
+                logging.info(
+                    f"[BIZ] calling Gemini, attempt={attempt + 1}, "
+                    f"is_owner={is_owner}, history_len={len(history)}, "
+                    f"msg_count={message_count}, search={enable_search}"
+                )
+                ai_response = await ai_handler.generate_response(
+                    message.text,
+                    history,
+                    message_count=message_count,
+                    is_owner=is_owner,
+                    user_name=first_name or "незнакомец",
+                    enable_search=enable_search,
+                )
+                if ai_response and ai_response.strip():
+                    logging.info(f"[BIZ] Gemini OK, len={len(ai_response)}")
+                    break
+            except Exception as e:
+                logging.error(
+                    f"[BIZ] Gemini FAILED attempt {attempt + 1}: "
+                    f"{type(e).__name__}: {e}",
+                    exc_info=True,
+                )
+                if attempt == 0:
+                    await asyncio.sleep(2)
 
-    # Дедупликация предложений внутри одного ответа
-    import re as _re
+        if not ai_response or not ai_response.strip():
+            ai_response = "Секунду, Сэр. Связь пропала."
 
-    def _words(s: str) -> set:
-        return {w for w in _re.findall(r"\w+", s.lower()) if len(w) > 3}
+        # Дедупликация предложений внутри одного ответа
+        import re as _re
 
-    sentences = [s.strip() for s in _re.split(r"[.!?]+", ai_response) if s.strip()]
-    seen_keys = set()
-    seen_word_sets = []
-    unique = []
-    for s in sentences:
-        key = s.lower()
-        if key in seen_keys:
-            continue
-        w = _words(s)
-        is_dup = False
-        for prev in seen_word_sets:
-            if not w or not prev:
+        def _words(s: str) -> set:
+            return {w for w in _re.findall(r"\w+", s.lower()) if len(w) > 3}
+
+        sentences = [s.strip() for s in _re.split(r"[.!?]+", ai_response) if s.strip()]
+        seen_keys = set()
+        seen_word_sets = []
+        unique = []
+        for s in sentences:
+            key = s.lower()
+            if key in seen_keys:
                 continue
-            if len(w & prev) / max(len(w), 1) >= 0.7:
-                is_dup = True
-                break
-        if is_dup:
-            continue
-        seen_keys.add(key)
-        seen_word_sets.append(w)
-        unique.append(s)
+            w = _words(s)
+            is_dup = False
+            for prev in seen_word_sets:
+                if not w or not prev:
+                    continue
+                if len(w & prev) / max(len(w), 1) >= 0.7:
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+            seen_keys.add(key)
+            seen_word_sets.append(w)
+            unique.append(s)
 
-    if len(unique) < len(sentences):
-        ai_response = ". ".join(unique)
-        if not ai_response.endswith((".", "!", "?")):
-            ai_response += "."
-        logging.info(f"[BIZ] dedup: {len(sentences)} -> {len(unique)}")
+        if len(unique) < len(sentences):
+            ai_response = ". ".join(unique)
+            if not ai_response.endswith((".", "!", "?")):
+                ai_response += "."
+            logging.info(f"[BIZ] dedup: {len(sentences)} -> {len(unique)}")
 
-    if len(ai_response) > 4000:
-        ai_response = ai_response[:4000] + "..."
+        if len(ai_response) > 4000:
+            ai_response = ai_response[:4000] + "..."
 
-    # --- Отправка ---
-    sent = False
+        # --- Отправка ---
+        sent = False
 
-    if bcid:
-        try:
-            await bot.send_message(
-                chat_id=message.chat.id,
-                text=ai_response,
-                business_connection_id=bcid,
-            )
-            sent = True
-            logging.info("[BIZ] sent via send_message + bcid")
-        except Exception as e:
-            logging.error(f"[BIZ] send+bcid FAILED: {e}", exc_info=True)
+        if bcid:
+            try:
+                await bot.send_message(
+                    chat_id=message.chat.id,
+                    text=ai_response,
+                    business_connection_id=bcid,
+                )
+                sent = True
+                logging.info("[BIZ] sent via send_message + bcid")
+            except Exception as e:
+                logging.error(f"[BIZ] send+bcid FAILED: {e}", exc_info=True)
 
-    if not sent and bcid:
-        try:
-            await message.answer(ai_response, business_connection_id=bcid)
-            sent = True
-        except Exception as e:
-            logging.error(f"[BIZ] answer+bcid FAILED: {e}", exc_info=True)
+        if not sent and bcid:
+            try:
+                await message.answer(ai_response, business_connection_id=bcid)
+                sent = True
+            except Exception as e:
+                logging.error(f"[BIZ] answer+bcid FAILED: {e}", exc_info=True)
 
-    if not sent:
-        try:
-            await message.answer(ai_response)
-            sent = True
-        except Exception as e:
-            logging.error(f"[BIZ] answer FAILED: {e}", exc_info=True)
+        if not sent:
+            try:
+                await message.answer(ai_response)
+                sent = True
+            except Exception as e:
+                logging.error(f"[BIZ] answer FAILED: {e}", exc_info=True)
 
-    if sent:
-        new_history = (
-            history
-            + [
-                {"role": "user", "content": message.text},
-                {"role": "assistant", "content": ai_response},
-            ]
-        )[-10:]
-        _remember_history(history_key, new_history)
+        if sent:
+            new_history = (
+                history
+                + [
+                    {"role": "user", "content": message.text},
+                    {"role": "assistant", "content": ai_response},
+                ]
+            )[-10:]
+            _remember_history(history_key, new_history)
 
 
 async def on_startup(dispatcher: Dispatcher):
     await init_db()
-    await load_busy_state()
+    await load_carter_state()
     register_user_handlers(dispatcher)
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать"),
         BotCommand(command="help", description="Помощь"),
         BotCommand(command="status", description="Статус бота"),
-        BotCommand(command="busy", description="Включить режим занятости"),
-        BotCommand(command="available", description="Выключить режим занятости"),
+        BotCommand(command="carter_on", description="Включить Картера"),
+        BotCommand(command="carter_off", description="Отключить Картера"),
         BotCommand(command="reset", description="Сбросить историю всех диалогов"),
         BotCommand(command="resetuser", description="Сбросить историю для пользователя"),
     ])
