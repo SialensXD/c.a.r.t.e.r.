@@ -448,7 +448,7 @@ async def handle_message(message: types.Message):
                     await asyncio.sleep(2)
 
         if not ai_response or not ai_response.strip():
-            ai_response = "Секунду, Сэр. Связь пропала."
+            ai_response = "Секунду, отец... Что-то не так 😧"
 
         # Дедупликация предложений внутри одного ответа
         import re as _re
